@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+runtime="$root/.runtime/linux-3.12.16"
+if [ ! -f "$runtime/ready" ]; then
+    (cd "$root/vendor" && grep -v 'pc-windows' SHA256SUMS | sha256sum -c - >&2)
+    mkdir -p "$runtime"
+    tar -xzf "$root/vendor/unknown-linux-gnu.tar.gz" -C "$runtime"
+    touch "$runtime/ready"
+fi
+exec "$runtime/python/bin/python3" -I -S -X utf8 "$root/launch.py" "$@"

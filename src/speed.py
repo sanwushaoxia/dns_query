@@ -101,11 +101,15 @@ def pick_best_ipv4(
     if ranked:
         ranked.sort(key=lambda item: (-item[1], item[2]))
         ip, ok, median_ms = ranked[0]
-        return IpPick(ip=ip, latency_ms=median_ms, probes_ok=ok, probes_total=probe_count)
+        return IpPick(
+            ip=ip, latency_ms=median_ms, probes_ok=ok, probes_total=probe_count
+        )
 
-    return IpPick(ip=ipv4[0], latency_ms=None, probes_ok=0, probes_total=probe_count)
+    return None
 
 
-def pick_fastest_ipv4(ips: list[str], port: int = 443, timeout: float = 2.0) -> str | None:
+def pick_fastest_ipv4(
+    ips: list[str], port: int = 443, timeout: float = 2.0
+) -> str | None:
     pick = pick_best_ipv4(ips, port=port, timeout=timeout, probes=1)
     return pick.ip if pick else None

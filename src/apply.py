@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import argparse
+import difflib
+import subprocess
 import sys
 from pathlib import Path
 
 from .cli import collect_domains
+from .config import options
 from .hostsfile import (
     DEFAULT_HOSTS,
     apply_entries,
@@ -13,11 +16,9 @@ from .hostsfile import (
     merge_hosts,
     privileged_read,
     remove_managed,
-    render_managed_block,
     restore_hosts,
 )
-from .lookup import query_domains
-from .speed import pick_best_ipv4
+from .selector import run
 
 GITHUB_SHORTCUTS = frozenset({"github.com", "www.github.com"})
 
@@ -47,32 +48,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="preview (default), apply, remove managed block, restore backup, or show status",
     )
     parser.add_argument("domains", nargs="*", help="Extra domains, e.g. github.com")
-    parser.add_argument("--preset", default=None, help="Domain preset (default: github when none given)")
+    parser.add_argument(
+        "--preset", default=None, help="Domain preset (default: github when none given)"
+    )
     parser.add_argument("--from-file", type=Path, help="Read domains from a file")
     parser.add_argument("--dns", action="append", dest="dns_servers", metavar="IP")
     parser.add_argument("--no-doh", action="store_true")
-    parser.add_argument("--timeout", type=float, default=3.0)
+    options(parser, apply=True)
     parser.add_argument(
-        "--workers",
-        type=int,
-        default=8,
-        metavar="N",
-        help="Parallel domain queries (default: 8)",
+        "--force", action="store_true", help="Allow DNS fallback if all TCP probes fail"
     )
-    parser.add_argument(
-        "--fast",
-        action="store_true",
-        help="Fast mode: fewer resolvers, skip DoH, stop after first useful answer, 1 TCP probe",
-    )
-    parser.add_argument(
-        "--probes",
-        type=int,
-        default=3,
-        metavar="N",
-        help="TCP :443 probes per IP when picking the fastest address (default: 3)",
-    )
+    parser.add_argument("--diff", action="store_true", help="Show hosts diff")
     parser.add_argument("--hosts-file", type=Path, default=DEFAULT_HOSTS)
-    parser.add_argument("-y", "--yes", action="store_true", help="Do not prompt before writing")
+    parser.add_argument(
+        "-y", "--yes", action="store_true", help="Do not prompt before writing"
+    )
     return parser
 
 
@@ -85,20 +75,10 @@ def resolve_entries(args: argparse.Namespace) -> list[tuple[str, str]]:
         raise SystemExit("no domains to resolve")
 
     entries: list[tuple[str, str]] = []
-    probes = 1 if args.fast else max(1, args.probes)
-    print(f"querying {len(domains)} domain(s)...", file=sys.stderr)
-    results = query_domains(
-        domains,
-        dns_servers=args.dns_servers,
-        use_doh=not args.no_doh,
-        record_types=("A",),
-        timeout=args.timeout,
-        domain_workers=max(1, args.workers),
-        fast=args.fast,
-    )
+    results, choices = run(domains, args, ("A",), args.check)
     for result in results:
         domain = result.domain
-        pick = pick_best_ipv4(result.ipv4, probes=probes)
+        pick = choices[domain].selected
         if pick:
             detail = f"{pick.probes_ok}/{pick.probes_total} probes"
             if pick.latency_ms is not None:
@@ -110,8 +90,11 @@ def resolve_entries(args: argparse.Namespace) -> list[tuple[str, str]]:
                 detail += ", probe failed"
             print(f"  {domain} -> {pick.ip} ({detail})", file=sys.stderr)
             if pick.probes_ok == 0:
-                print(f"    :443 probe failed for {domain}; using DNS answer", file=sys.stderr)
-            elif len(result.ipv4) == 1 and any(
+                print(
+                    f"    :443 probe failed for {domain}; using DNS answer",
+                    file=sys.stderr,
+                )
+            elif len(result.ipv4) == 1 and all(
                 hit.source in {"OS resolver", "system DNS"} for hit in result.hits
             ):
                 print(
@@ -120,13 +103,25 @@ def resolve_entries(args: argparse.Namespace) -> list[tuple[str, str]]:
                 )
             entries.append((pick.ip, domain))
         else:
-            print(f"  {domain} -> unresolved (skipped)", file=sys.stderr)
-            if result.errors:
+            print(
+                f"  {domain} -> no usable address (kept previous mapping)",
+                file=sys.stderr,
+            )
+            if choices[domain].rejected:
+                print(
+                    f"    {args.check} verification failed: {', '.join(choices[domain].rejected)}",
+                    file=sys.stderr,
+                )
+            elif result.ipv4:
+                print("    all TCP probes failed", file=sys.stderr)
+            elif result.errors:
                 print("    DNS errors:", file=sys.stderr)
                 for err in result.errors[:6]:
                     print(f"      {err}", file=sys.stderr)
                 if len(result.errors) > 6:
-                    print(f"      ... and {len(result.errors) - 6} more", file=sys.stderr)
+                    print(
+                        f"      ... and {len(result.errors) - 6} more", file=sys.stderr
+                    )
                 print(
                     "    tip: try --dns <your-router-dns> or --timeout 10 if public DNS is blocked",
                     file=sys.stderr,
@@ -167,57 +162,71 @@ def confirm(prompt: str) -> bool:
 
 def write_entries(args: argparse.Namespace, entries: list[tuple[str, str]]) -> int:
     _, removed, bak = apply_entries(args.hosts_file, entries)
+    if bak is None:
+        print("unchanged", file=sys.stderr)
+        return 0
     print(f"updated {args.hosts_file} ({len(entries)} entries)", file=sys.stderr)
     print(f"backup: {bak}", file=sys.stderr)
     if removed:
         print(f"replaced {len(removed)} previous hosts line(s)", file=sys.stderr)
+    if args.hosts_file.resolve() != DEFAULT_HOSTS.resolve():
+        return 0
     flushed = flush_dns_cache()
     if flushed:
         print(f"flushed DNS cache via {flushed}", file=sys.stderr)
     else:
-        print("hosts updated; flush local DNS cache if the old IP is still used", file=sys.stderr)
+        print(
+            "hosts updated; flush local DNS cache if the old IP is still used",
+            file=sys.stderr,
+        )
     return 0
 
 
-def cmd_preview(args: argparse.Namespace) -> int:
-    entries = resolve_entries(args)
-    if not entries:
-        print("no resolvable domains", file=sys.stderr)
-        return 1
+def cmd_update(args):
     current = privileged_read(args.hosts_file)
-    _, removed = merge_hosts(current, entries)
-    print(render_managed_block(entries), end="")
-    sys.stdout.flush()
-    if removed:
-        print(f"# would replace {len(removed)} existing hosts line(s)", file=sys.stderr)
-
-    if args.yes or confirm(f"write {len(entries)} entries to {args.hosts_file}? [y/N] "):
-        return write_entries(args, entries)
-
-    print("aborted", file=sys.stderr)
-    return 0
-
-
-def cmd_apply(args: argparse.Namespace) -> int:
+    extract_managed_block(current)
     entries = resolve_entries(args)
     if not entries:
-        print("no resolvable domains", file=sys.stderr)
+        print("no usable addresses, no changes", file=sys.stderr)
         return 1
-    print(render_managed_block(entries), end="")
-    sys.stdout.flush()
-    if not args.yes and not confirm(f"write {len(entries)} entries to {args.hosts_file}? [y/N] "):
-        print("aborted", file=sys.stderr)
+    merged, removed = merge_hosts(current, entries)
+    if args.diff:
+        sys.stdout.writelines(
+            difflib.unified_diff(
+                current.replace("\r\n", "\n").splitlines(True),
+                merged.replace("\r\n", "\n").splitlines(True),
+                fromfile="before",
+                tofile="after",
+            )
+        )
+    else:
+        print((extract_managed_block(merged) or "").replace("\r\n", "\n"), end="")
+    if removed:
+        print(f"would change {len(removed)} unmanaged lines", file=sys.stderr)
+    if current == merged:
+        print("unchanged", file=sys.stderr)
+        return 0
+    if args.action == "preview":
+        return 0
+    if not args.yes and not confirm(
+        f"write {len(entries)} entries to {args.hosts_file}? [y/N] "
+    ):
         return 130
+    if current != privileged_read(args.hosts_file):
+        raise ValueError("hosts changed during preview, retry")
     return write_entries(args, entries)
 
 
 def cmd_remove(args: argparse.Namespace) -> int:
-    if not args.yes and not confirm(f"remove dns-query block from {args.hosts_file}? [y/N] "):
+    if not args.yes and not confirm(
+        f"remove dns-query block from {args.hosts_file}? [y/N] "
+    ):
         print("aborted", file=sys.stderr)
         return 130
     if remove_managed(args.hosts_file):
         print(f"removed managed block from {args.hosts_file}", file=sys.stderr)
-        flush_dns_cache()
+        if args.hosts_file.resolve() == DEFAULT_HOSTS.resolve():
+            flush_dns_cache()
         return 0
     print("no managed block found", file=sys.stderr)
     return 1
@@ -229,7 +238,8 @@ def cmd_restore(args: argparse.Namespace) -> int:
         return 130
     source = restore_hosts(args.hosts_file)
     print(f"restored {args.hosts_file} from {source}", file=sys.stderr)
-    flush_dns_cache()
+    if args.hosts_file.resolve() == DEFAULT_HOSTS.resolve():
+        flush_dns_cache()
     return 0
 
 
@@ -239,22 +249,22 @@ def cmd_status(args: argparse.Namespace) -> int:
     if block is None:
         print(f"no dns-query managed block in {args.hosts_file}")
         return 1
-    print(block, end="")
+    print(block.replace("\r\n", "\n"), end="")
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     actions = {
-        "preview": cmd_preview,
-        "apply": cmd_apply,
+        "preview": cmd_update,
+        "apply": cmd_update,
         "remove": cmd_remove,
         "restore": cmd_restore,
         "status": cmd_status,
     }
     try:
         return actions[args.action](args)
-    except (PermissionError, FileNotFoundError) as exc:
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         print(exc, file=sys.stderr)
         return 1
 

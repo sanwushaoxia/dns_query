@@ -4,22 +4,29 @@ import json
 import socket
 import urllib.error
 import urllib.request
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import TimeoutError as FuturesTimeout
 from dataclasses import dataclass, field
-from typing import Iterable, Literal
+from time import monotonic
+from typing import Literal
 
 import dns.exception
 import dns.resolver
 
-from .resolvers import DEFAULT_DOH_RESOLVERS, DnsResolver, DohResolver, get_dns_resolvers
+from .resolvers import (
+    DEFAULT_DOH_RESOLVERS,
+    DnsResolver,
+    DohResolver,
+    get_dns_resolvers,
+)
+from .validator import normalize, valid_ip
 
 RECORD_TYPES = ("A", "AAAA")
 FALLBACK_TIMEOUT = 2.0
-EARLY_EXIT_MIN_RESPONSES = 3
+
 
 JobKind = Literal["classic", "doh", "system", "os"]
-
-_classic_resolvers: dict[str, dns.resolver.Resolver] = {}
 
 
 @dataclass
@@ -27,6 +34,7 @@ class AddressHit:
     ip: str
     record_type: str
     source: str
+    ttl: int = 0
 
 
 @dataclass
@@ -59,17 +67,10 @@ def unique_ips(values: Iterable[str]) -> list[str]:
 
 
 def _classic_resolver(address: str, timeout: float) -> dns.resolver.Resolver:
-    cached = _classic_resolvers.get(address)
-    if cached is not None:
-        cached.lifetime = timeout
-        cached.timeout = timeout
-        return cached
-
     stub = dns.resolver.Resolver(configure=False)
     stub.nameservers = [address]
     stub.lifetime = timeout
     stub.timeout = timeout
-    _classic_resolvers[address] = stub
     return stub
 
 
@@ -82,7 +83,12 @@ def _query_classic(
     stub = _classic_resolver(resolver.address, timeout)
     answers = stub.resolve(domain, record_type)
     return [
-        AddressHit(ip=rdata.address, record_type=record_type, source=resolver.name)
+        AddressHit(
+            ip=rdata.address,
+            record_type=record_type,
+            source=resolver.name,
+            ttl=answers.chaining_result.minimum_ttl,
+        )
         for rdata in answers
     ]
 
@@ -99,19 +105,26 @@ def _query_doh(
         url,
         headers={
             "Accept": "application/dns-json",
-            "User-Agent": "dns-query/0.1",
+            "User-Agent": "dns-query/0.2",
         },
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
         payload = json.loads(response.read().decode("utf-8"))
 
     hits: list[AddressHit] = []
-    for answer in payload.get("Answer") or []:
+    answers = payload.get("Answer") or []
+    ttl = min((int(answer.get("TTL", 0)) for answer in answers), default=0)
+    for answer in answers:
         if answer.get("type") in (1, 28) and answer.get("data"):
             record = "A" if answer["type"] == 1 else "AAAA"
-            if record == record_type:
+            if record == record_type and valid_ip(answer["data"], record):
                 hits.append(
-                    AddressHit(ip=answer["data"], record_type=record, source=resolver.name)
+                    AddressHit(
+                        ip=answer["data"],
+                        record_type=record,
+                        source=resolver.name,
+                        ttl=ttl,
+                    )
                 )
     return hits
 
@@ -126,7 +139,12 @@ def _query_system(
     stub.timeout = timeout
     answers = stub.resolve(domain, record_type)
     return [
-        AddressHit(ip=rdata.address, record_type=record_type, source="system DNS")
+        AddressHit(
+            ip=rdata.address,
+            record_type=record_type,
+            source="system DNS",
+            ttl=answers.chaining_result.minimum_ttl,
+        )
         for rdata in answers
     ]
 
@@ -142,7 +160,9 @@ def _query_os_resolver(domain: str, record_type: str) -> list[AddressHit]:
 
     infos = socket.getaddrinfo(domain, None, family, socket.SOCK_STREAM)
     ips = unique_ips(info[4][0] for info in infos)
-    return [AddressHit(ip=ip, record_type=record_type, source="OS resolver") for ip in ips]
+    return [
+        AddressHit(ip=ip, record_type=record_type, source="OS resolver") for ip in ips
+    ]
 
 
 def _run_job(
@@ -178,105 +198,165 @@ def _run_job(
     return [], f"{label} {record_type}: unknown job"
 
 
-def _has_record_hit(result: LookupResult, record_types: tuple[str, ...]) -> bool:
-    return any(hit.record_type in record_types for hit in result.hits)
+def provider(source):
+    return (
+        "local"
+        if source in ("system DNS", "OS resolver")
+        else source.removesuffix(" DoH")
+    )
 
 
-def _should_stop(
-    result: LookupResult,
-    completed: int,
-    *,
-    fast: bool,
-    record_types: tuple[str, ...],
-) -> bool:
-    if not _has_record_hit(result, record_types):
-        return False
+def _should_stop(result, types, fast):
     if fast:
-        return True
-    return completed >= EARLY_EXIT_MIN_RESPONSES
+        return bool(result.hits)
+    return all(
+        len({provider(h.source) for h in result.hits if h.record_type == kind}) >= 2
+        for kind in types
+    )
 
 
-def _cancel_pending(futures: dict[Future, object]) -> None:
-    for future in futures:
-        future.cancel()
+def _timed_job(*args):
+    start = monotonic()
+    hits, error = _run_job(*args)
+    return hits, error, monotonic() - start
 
 
-def query_domain(
-    domain: str,
-    dns_servers: list[str] | None = None,
-    use_doh: bool = True,
-    record_types: Iterable[str] = RECORD_TYPES,
-    timeout: float = 3.0,
-    workers: int = 12,
+def _resolve(
+    domain,
+    pool,
     *,
-    fast: bool = False,
-    fallback_timeout: float = FALLBACK_TIMEOUT,
-) -> LookupResult:
-    """Resolve a domain via public DNS, DoH, and parallel system/OS fallbacks."""
-    result = LookupResult(domain=domain)
+    dns_servers=None,
+    use_doh=True,
+    record_types=RECORD_TYPES,
+    timeout=3.0,
+    fast=False,
+    fallback_timeout=FALLBACK_TIMEOUT,
+    full=False,
+    strict=False,
+    cache=None,
+    budget=None,
+):
+    result = LookupResult(domain)
     types = tuple(record_types)
-    effective_doh = use_doh and not fast
+    jobs = [("classic", r, timeout) for r in get_dns_resolvers(dns_servers, fast=fast)]
+    if use_doh and not fast:
+        jobs.extend(("doh", r, timeout) for r in DEFAULT_DOH_RESOLVERS)
+    jobs.extend([("system", None, fallback_timeout), ("os", None, fallback_timeout)])
+    if cache:
 
-    jobs: list[tuple[JobKind, DnsResolver | DohResolver | None, str, float]] = []
-    for resolver in get_dns_resolvers(dns_servers, fast=fast):
-        for record_type in types:
-            jobs.append(("classic", resolver, record_type, timeout))
+        def score(job):
+            kind, r, _ = job
+            return cache.get(("speed", r.name if r else kind)) or 0.25
 
-    if effective_doh:
-        for resolver in DEFAULT_DOH_RESOLVERS:
-            for record_type in types:
-                jobs.append(("doh", resolver, record_type, timeout))
+        jobs.sort(key=score)
+    pending = {}
+    missing = []
+    for kind, r, limit in jobs:
+        label = r.name if r else kind
+        for record in types:
+            key = ("dns", domain, kind, label, record, limit)
+            saved = cache.get(key) if cache and kind != "os" else None
+            if saved is None:
+                missing.append((kind, r, limit, label, record, key))
+            elif saved["error"]:
+                result.errors.append(saved["error"])
+            else:
+                result.hits.extend(
+                    AddressHit(ip, record, saved["source"])
+                    for ip in saved["ips"]
+                    if valid_ip(ip, record)
+                )
 
-    for record_type in types:
-        jobs.append(("system", None, record_type, fallback_timeout))
-        jobs.append(("os", None, record_type, fallback_timeout))
+    def done():
+        return not (full or strict) and _should_stop(result, types, fast)
 
-    pending: dict[Future, tuple[JobKind, str]] = {}
-    pool = ThreadPoolExecutor(max_workers=workers)
-    try:
-        for kind, resolver, record_type, job_timeout in jobs:
-            future = pool.submit(_run_job, kind, domain, record_type, job_timeout, resolver)
-            pending[future] = (kind, record_type)
-
-        completed = 0
-        for future in as_completed(pending):
-            _kind, record_type = pending[future]
-            hits, error = future.result()
-            if hits:
+    if not done():
+        for kind, r, limit, label, record, key in missing:
+            job = pool.submit(
+                _timed_job, kind, domain, record, min(limit, budget or limit), r
+            )
+            pending[job] = (kind, label, key)
+        try:
+            for future in as_completed(pending, timeout=budget):
+                kind, label, key = pending[future]
+                hits, error, duration = future.result()
                 result.hits.extend(hits)
-            elif error:
-                result.errors.append(error)
-            completed += 1
-            if _should_stop(result, completed, fast=fast, record_types=types):
-                _cancel_pending(pending)
-                break
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
-
+                if error:
+                    result.errors.append(error)
+                if cache:
+                    cache.put(("speed", label), duration if hits else 10, 300)
+                    if kind != "os":
+                        ttl = min([300] + [h.ttl for h in hits]) if hits else 15
+                        cache.put(
+                            key,
+                            {
+                                "ips": [h.ip for h in hits],
+                                "source": hits[0].source if hits else label,
+                                "error": error,
+                            },
+                            ttl,
+                        )
+                if done():
+                    break
+        except FuturesTimeout:
+            result.errors.append("DNS budget exceeded")
+        finally:
+            for future in pending:
+                future.cancel()
+    if strict:
+        trusted = {
+            ip
+            for ip in result.ips
+            if len({provider(h.source) for h in result.hits if h.ip == ip}) >= 2
+        }
+        result.hits = [h for h in result.hits if h.ip in trusted]
+        if not trusted:
+            result.errors.append("no agreement between providers")
     return result
 
 
-def query_domains(
-    domains: Iterable[str],
+def query_domain(
+    domain,
+    dns_servers=None,
+    use_doh=True,
+    record_types=RECORD_TYPES,
+    timeout=3.0,
+    workers=12,
     *,
-    domain_workers: int = 8,
+    fast=False,
+    fallback_timeout=FALLBACK_TIMEOUT,
     **kwargs,
-) -> list[LookupResult]:
-    """Resolve many domains in parallel, preserving input order."""
-    ordered = list(domains)
-    if not ordered:
-        return []
-    if len(ordered) == 1:
-        return [query_domain(ordered[0], **kwargs)]
+):
+    return query_domains(
+        [domain],
+        dns_servers=dns_servers,
+        use_doh=use_doh,
+        record_types=record_types,
+        timeout=timeout,
+        workers=workers,
+        fast=fast,
+        fallback_timeout=fallback_timeout,
+        **kwargs,
+    )[0]
 
-    by_domain: dict[str, LookupResult] = {}
-    pool = ThreadPoolExecutor(max_workers=domain_workers)
+
+def query_domains(
+    domains: Iterable[str], *, domain_workers=8, workers=32, progress=None, **kwargs
+):
+    ordered = [normalize(d) for d in domains]
+    unique = dict.fromkeys(ordered)
+    if "record_types" in kwargs:
+        kwargs["record_types"] = tuple(kwargs["record_types"])
+    pool = ThreadPoolExecutor(max_workers=workers)
+    results = {}
     try:
-        futures = {pool.submit(query_domain, domain, **kwargs): domain for domain in ordered}
-        for future in as_completed(futures):
-            domain = futures[future]
-            by_domain[domain] = future.result()
+        with ThreadPoolExecutor(max_workers=domain_workers) as coordinators:
+            futures = [coordinators.submit(_resolve, d, pool, **kwargs) for d in unique]
+            for future in as_completed(futures):
+                result = future.result()
+                results[result.domain] = result
+                if progress:
+                    progress(f"DNS {len(results)}/{len(unique)} {result.domain}")
     finally:
-        pool.shutdown(wait=True)
-
-    return [by_domain[domain] for domain in ordered]
+        pool.shutdown(wait=False, cancel_futures=True)
+    return [results[d] for d in ordered]

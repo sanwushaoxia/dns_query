@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dns-query"
+version = "0.2.0"
+requires-python = ">=3.10"
+dependencies = ["dnspython==2.8.0"]
+
+[project.scripts]
+dns-query = "dns_query.cli:main"
+
+[tool.setuptools]
+packages = ["dns_query", "dns_query.presets_data"]
+package-dir = {dns_query = "src", "dns_query.presets_data" = "presets"}
+
+[tool.setuptools.package-data]
+"dns_query.presets_data" = ["*.txt"]
+
+[tool.ruff]
+target-version = "py310"

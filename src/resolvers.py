@@ -41,7 +41,9 @@ DEFAULT_DOH_RESOLVERS: tuple[DohResolver, ...] = (
 )
 
 
-def get_dns_resolvers(addresses: list[str] | None, *, fast: bool = False) -> list[DnsResolver]:
+def get_dns_resolvers(
+    addresses: list[str] | None, *, fast: bool = False
+) -> list[DnsResolver]:
     if addresses:
         named = {item.address: item.name for item in DEFAULT_DNS_RESOLVERS}
         return [

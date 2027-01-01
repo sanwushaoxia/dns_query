@@ -1,0 +1,25 @@
+name: Offline checks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      ubuntu:
+        description: Run optional Ubuntu checks
+        type: boolean
+        default: false
+jobs:
+  tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: .\dns-query.cmd --help
+      - run: .\.runtime\windows-3.12.16\python\python.exe -S -m unittest discover -s tests -v
+
+  ubuntu:
+    if: github.event_name == 'workflow_dispatch' && inputs.ubuntu
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh dns-query --help
+      - run: .runtime/linux-3.12.16/python/bin/python3 -S -m unittest discover -s tests -v

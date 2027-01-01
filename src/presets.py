@@ -5,6 +5,10 @@ from pathlib import Path
 PRESET_DIR = Path(__file__).resolve().parent.parent / "presets"
 
 
+if __package__ == "dns_query":
+    PRESET_DIR = Path(__file__).resolve().parent / "presets_data"
+
+
 def list_presets() -> list[str]:
     if not PRESET_DIR.exists():
         return []
@@ -13,7 +17,7 @@ def list_presets() -> list[str]:
 
 def load_preset(name: str) -> list[str]:
     path = PRESET_DIR / f"{name}.txt"
-    if not path.exists():
+    if name not in list_presets():
         available = ", ".join(list_presets()) or "(none)"
         raise FileNotFoundError(f"unknown preset {name!r}; available: {available}")
     return load_domain_file(path)
